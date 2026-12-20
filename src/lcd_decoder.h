@@ -34,8 +34,10 @@ public:
 
   /*
    * Invalidate all state after a stream discontinuity.  Data writes are
-   * ignored until a page command (which also resets the column, matching the
-   * controller behaviour) or both column address nibbles have been received.
+   * ignored until the page is known again (a page command, which also resets
+   * the column, matching the controller behaviour) and both column nibbles
+   * are known.  Explicit column nibbles alone cannot make the stream
+   * synchronized; a page command supplies the page and resets the column.
    */
   void invalidate() {
     _page = 0;

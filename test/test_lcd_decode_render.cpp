@@ -3,6 +3,8 @@
  * Build (from repository root):
  *   g++ -std=c++11 -Wall -Wextra -I src test/test_lcd_decode_render.cpp -o test_decode_render
  *   ./test_decode_render
+ * If g++ is unavailable, a Zig toolchain works too:
+ *   zig c++ -std=c++11 -Wall -Wextra -I src test/test_lcd_decode_render.cpp -o test_decode_render.exe
  */
 
 #include <cstdio>
@@ -106,6 +108,12 @@ static void testDiscontinuityInvalidatesUntilResync() {
   r = d.feed(true, 0x06);
   CHECK(r.has_pixel && r.x == 0x15 && r.page == 2 && r.value == 0x06);
 
+  // Low nibble first, then high nibble (old low nibble is kept until replaced).
+  CHECK(!d.feed(false, 0x03).has_pixel);
+  CHECK(!d.feed(false, 0x12).has_pixel);
+  r = d.feed(true, 0x07);
+  CHECK(r.has_pixel && r.x == 0x23 && r.page == 2 && r.value == 0x07);
+
   d.invalidate();
   CHECK(!d.feed(false, 0xB2).has_pixel);
   CHECK(!d.feed(false, 0x12).has_pixel); // high nibble 2, low reset 0 by page
@@ -152,6 +160,14 @@ static void testOutOfPageAndHiddenColumnsDoNotOOB() {
   CHECK(!right.feed(false, 0x17).has_pixel);
   CHECK(!right.feed(false, 0x08).has_pixel); // 120 -> x=240, outside
   CHECK(!right.feed(true, 0x44).has_pixel);
+
+  // Last visible CS2 column is 119 (absolute x=239); the next write is hidden.
+  CHECK(!right.feed(false, 0x17).has_pixel);
+  CHECK(!right.feed(false, 0x07).has_pixel); // column 119
+  LcdHalfDecoder::Result last = right.feed(true, 0x55);
+  CHECK(last.has_pixel && last.x == ORIGINAL_LCD_WIDTH - 1 && last.page == 0);
+  CHECK(!right.feed(true, 0x66).has_pixel);
+  CHECK(right.column() == 121);
 }
 
 static void testExplicitColumnAndB0ResetCompatibility() {
@@ -263,6 +279,33 @@ static void testDirtyGridRunsAndPartialUpdates() {
   CHECK(run.page == 0 && run.x == 2 && run.len == 2);
   CHECK(!g.any());
   CHECK(fb[2][0] == 0x80 && fb[3][0] == 0x81 && fb[1][0] == 0x11 && fb[4][0] == 0x14);
+
+  // Render-unit bound: draining a fully dirty grid in bounded strips takes a
+  // fixed number of chunks and never exceeds the strip buffer.
+  std::memset(fb, 0, sizeof(fb));
+  fb[ORIGINAL_LCD_WIDTH - 1][Y_PACKED_BYTES_LENGTH - 1] = 0x81;
+  uint16_t strip[MAX_PARALLEL_STRIP_CELLS * ZOOM_X * 8 * ZOOM_Y];
+  g.markAll();
+  uint32_t drained = 0;
+  uint16_t chunks = 0;
+  while (g.takeRun(run, MAX_PARALLEL_STRIP_CELLS)) {
+    CHECK(run.len >= 1 && run.len <= MAX_PARALLEL_STRIP_CELLS);
+    CHECK(run.x + run.len <= ORIGINAL_LCD_WIDTH);
+    CHECK(run.page < Y_PACKED_BYTES_LENGTH);
+    buildParallelStrip(strip, fb, run.x, run.len, run.page, 0x0000, 0xFFFF,
+                       ZOOM_X, ZOOM_Y);
+    drained += run.len;
+    ++chunks;
+  }
+  CHECK(drained == (uint32_t)ORIGINAL_LCD_WIDTH * Y_PACKED_BYTES_LENGTH);
+  CHECK(chunks == ((ORIGINAL_LCD_WIDTH + MAX_PARALLEL_STRIP_CELLS - 1) / MAX_PARALLEL_STRIP_CELLS) * Y_PACKED_BYTES_LENGTH);
+  CHECK(!g.any());
+
+  // The last strip covers the final cell without reading past the buffer.
+  buildParallelStrip(strip, fb, ORIGINAL_LCD_WIDTH - 1, 1,
+                     Y_PACKED_BYTES_LENGTH - 1, 0x0000, 0xFFFF, ZOOM_X, ZOOM_Y);
+  CHECK(strip[0] == 0x0000); // bit 0 set -> top pixel is foreground
+  CHECK(strip[(8 * ZOOM_Y - 1) * ZOOM_X] == 0x0000); // bit 7 set -> bottom too
 }
 
 static void testParallelStripColorCoordinatesAndZoom() {
