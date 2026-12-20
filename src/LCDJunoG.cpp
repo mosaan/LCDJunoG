@@ -23,45 +23,141 @@ This array tells the interrupt handler which instance has interrupted.
 The interrupt handler has only the ints0 register to go on, so this array needs as many spots as there are DMA channels. 
 */
 #define NUM_DMA_CHANS 12
-volatile LCDJunoG *active_inputs[NUM_DMA_CHANS] = {nullptr};
+LCDJunoG * volatile active_inputs[NUM_DMA_CHANS] = {nullptr};
+static bool lcdjunog_dma_irq_installed = false;
+
+// Number of words that can be safely delivered before the next DMA write
+// could target the consumer's cell. One slot of the ring is kept as a guard
+// against a DMA write in flight to the oldest slot while the CPU reads it.
+#define LCDJUNOG_RX_SAFE_WORDS (LCDJUNOG_RX_RING_WORDS - 1u)
+
+static_assert((LCDJUNOG_RX_RING_WORDS & (LCDJUNOG_RX_RING_WORDS - 1u)) == 0u,
+              "RX ring word count must be a power of two");
+static_assert((1u << LCDJUNOG_RX_RING_SIZE_BITS) == LCDJUNOG_RX_RING_BYTES,
+              "RX ring DMA wrap size must match ring byte size");
+static_assert(alignof(LCDJunoG) >= LCDJUNOG_RX_RING_BYTES,
+              "LCDJunoG must be aligned for DMA ring wrapping");
+
+static inline void lcdjunog_compiler_barrier() {
+    __asm__ __volatile__("" ::: "memory");
+}
+
+static inline void lcdjunog_data_barrier() {
+#if defined(__arm__) || defined(__ARM_ARCH)
+    __asm__ __volatile__("dmb" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+static inline void lcdjunog_saturating_add(uint32_t &acc, uint64_t delta) {
+    if (acc == 0xFFFFFFFFu) return;
+    if (delta >= (uint64_t)(0xFFFFFFFFu - acc)) {
+        acc = 0xFFFFFFFFu;
+    } else {
+        acc += (uint32_t)delta;
+    }
+}
+
+// Monotonic 64-bit producer sequence number: base of the current DMA epoch
+// plus the number of transfers completed in that epoch. A seqlock coordinates
+// with the rare DMA completion IRQ that re-arms the epoch.
+static uint64_t lcdjunog_snapshot_producer(LCDJunoG *instance) {
+    uint32_t seq1, seq2;
+    uint64_t base;
+    uint32_t remaining;
+    uint chan = instance->_dma_chan;
+
+    do {
+        seq1 = instance->_rx_epoch_seq;
+        lcdjunog_data_barrier();
+        base = instance->_rx_epoch_base;
+        remaining = dma_hw->ch[chan].transfer_count;
+        lcdjunog_compiler_barrier();
+        seq2 = instance->_rx_epoch_seq;
+    } while (seq1 != seq2 || (seq1 & 1u) != 0u);
+
+    return base + (uint64_t)(uint32_t)(LCDJUNOG_RX_DMA_MAX_TRANSFERS - remaining);
+}
+
+static void lcdjunog_dma_rearm(LCDJunoG *instance) {
+    uint chan = instance->_dma_chan;
+
+    // Seqlock odd: epoch/base/count are being updated.
+    instance->_rx_epoch_seq = instance->_rx_epoch_seq + 1u;
+    lcdjunog_data_barrier();
+
+    instance->_rx_epoch_base = instance->_rx_epoch_base + LCDJUNOG_RX_DMA_MAX_TRANSFERS;
+
+    // Only the count (reload and live) is reloaded/triggered. The write address
+    // is intentionally left at its ring-wrapped position; resetting it would
+    // break the ring indexing.
+    dma_channel_set_trans_count(chan, LCDJUNOG_RX_DMA_MAX_TRANSFERS, true);
+
+    instance->_rx_dma_rearms = instance->_rx_dma_rearms + 1u;
+
+    lcdjunog_data_barrier();
+    instance->_rx_epoch_seq = instance->_rx_epoch_seq + 1u;
+}
 
 LCDJunoG::return_code LCDJunoG::begin(uint pin, PIO pio, uint cs)
 {
-    if(!_prgm_loaded) {
-        /* 
-        Attempt to load the PIO assembly program into the PIO program memory
-        */
-
-        if (cs == 1) {
-            if (!pio_can_add_program(pio, &LCDJunoG_cs1_program))
-            {
-                return ERR_INSUFFICIENT_PRGM_MEM;
-            }
-            _prgm_offset = pio_add_program(pio, &LCDJunoG_cs1_program);
-
-        } else if (cs == 2) {
-            if (!pio_can_add_program(pio, &LCDJunoG_cs2_program))
-            {
-                return ERR_INSUFFICIENT_PRGM_MEM;
-            }
-            _prgm_offset = pio_add_program(pio, &LCDJunoG_cs2_program);
-        }
-        _prgm_loaded = true;
+    if (cs != 1 && cs != 2) {
+        return ERR_INVALID_ARGUMENT;
+    }
+    if (_begun) {
+        return ERR_INVALID_ARGUMENT;
+    }
+    // D0-D7 must fit in the PIO's 32-pin input window and on RP2040 GPIOs.
+    if (pin > 22) {
+        return ERR_INVALID_ARGUMENT;
     }
 
-    /* 
-    Attempt to claim an unused State Machine into the PIO program memory
-    */
+    auto *program = (cs == 1) ? &LCDJunoG_cs1_program : &LCDJunoG_cs2_program;
+    uint offset = 0;
+
+    if (!_prgm_loaded) {
+        if (!pio_can_add_program(pio, program)) {
+            return ERR_INSUFFICIENT_PRGM_MEM;
+        }
+        int added = (int)pio_add_program(pio, program);
+        if (added < 0) {
+            return ERR_INSUFFICIENT_PRGM_MEM;
+        }
+        offset = (uint)added;
+        _prgm_offset = offset;
+        _prgm_loaded = true;
+    } else {
+        offset = _prgm_offset;
+    }
 
     int sm = pio_claim_unused_sm(pio, false);
-    if (sm == -1)
-    {
+    if (sm == -1) {
+        if (_prgm_loaded) {
+            pio_remove_program(pio, program, _prgm_offset);
+            _prgm_loaded = false;
+            _prgm_offset = 0;
+        }
         return ERR_NO_SM_AVAILABLE;
     }
 
+    int chan = dma_claim_unused_channel(false);
+    if (chan < 0 || chan >= NUM_DMA_CHANS || active_inputs[chan] != nullptr) {
+        if (chan >= 0) {
+            dma_channel_unclaim((uint)chan);
+        }
+        pio_sm_unclaim(pio, (uint)sm);
+        if (_prgm_loaded) {
+            pio_remove_program(pio, program, _prgm_offset);
+            _prgm_loaded = false;
+            _prgm_offset = 0;
+        }
+        return ERR_NO_DMA_CHANNEL;
+    }
+
     // Set this pin's GPIO function (connect PIO to the pad)
-    pio_sm_set_consecutive_pindirs(pio, sm, pin, 8, false);
-    pio_sm_set_pindirs_with_mask(pio, sm, 0, 1 << RS_PIN_RELATIVE_POSITION );
+    pio_sm_set_consecutive_pindirs(pio, (uint)sm, pin, 8, false);
+    pio_sm_set_pindirs_with_mask(pio, (uint)sm, 0, 1 << RS_PIN_RELATIVE_POSITION);
     {
         uint32_t pin_offset;
         // init Data Pins
@@ -79,7 +175,7 @@ LCDJunoG::return_code LCDJunoG::begin(uint pin, PIO pio, uint cs)
     pio_sm_config sm_conf;
     if (cs == 1) 
         sm_conf = LCDJunoG_cs1_program_get_default_config(_prgm_offset);
-    else if (cs == 2) 
+    else
         sm_conf = LCDJunoG_cs2_program_get_default_config(_prgm_offset);
     sm_config_set_in_pins(&sm_conf, pin); // for WAIT, IN
     sm_config_set_jmp_pin(&sm_conf, pin); // for JMP
@@ -91,72 +187,70 @@ LCDJunoG::return_code LCDJunoG::begin(uint pin, PIO pio, uint cs)
     sm_config_set_fifo_join(&sm_conf, PIO_FIFO_JOIN_RX);
 
     // Load our configuration, jump to the start of the program and run the State Machine
-    pio_sm_init(pio, sm, _prgm_offset, &sm_conf);
+    pio_sm_init(pio, (uint)sm, _prgm_offset, &sm_conf);
 
     _pio = pio;
-    _sm = sm;
+    _sm = (uint)sm;
     _cs = cs;
     _pin = pin;
-    _buf = nullptr;
-    _cb = nullptr;
+    _dma_chan = (uint)chan;
+    _rx_started = false;
+    _rx_read_seq = 0;
+    _rx_epoch_seq = 0;
+    _rx_epoch_base = 0;
+    _rx_discontinuity_events = 0;
+    _rx_words_skipped = 0;
+    _rx_dma_rearms = 0;
 
-    _dma_chan = dma_claim_unused_channel(true);
-
-    if (active_inputs[_dma_chan] != nullptr) {
-        return ERR_NO_SM_AVAILABLE;
-    }
-    active_inputs[_dma_chan] = this;
+    active_inputs[chan] = this;
+    _begun = true;
 
     return SUCCESS;
 }
 
-void LCDJunoG::read(volatile uint32_t *buffer)
-{
-    if(_buf==nullptr) {
-        read_async(buffer);
-    }
-    unsigned long start = _last_packet_timestamp;
-    while(_last_packet_timestamp == start) {
-        tight_loop_contents();
-    }
-}
-
 void lcdjunog_dma_handler() {
-    for(int i=0;i<NUM_DMA_CHANS;i++) {
-        if(active_inputs[i]!=nullptr && (dma_hw->ints0 & (1u<<i))) {
-            dma_hw->ints0 = 1u << i;
-            volatile LCDJunoG *instance = active_inputs[i];
+    // Snapshot the pending bits so two channels that complete together are
+    // both serviced without clearing each other's interrupt.
+    uint32_t pending = dma_hw->ints0;
+    for (int i = 0; i < NUM_DMA_CHANS; i++) {
+        uint32_t bit = 1u << i;
+        if ((pending & bit) == 0) continue;
+        LCDJunoG *instance = active_inputs[i];
+        if (instance == nullptr) continue;
 
-            dma_channel_set_write_addr(i, instance->_buf, true);
-            pio_sm_exec(instance->_pio, instance->_sm, pio_encode_jmp(instance->_prgm_offset));
-            pio_sm_clear_fifos(instance->_pio, instance->_sm);
+        // Acknowledge only channels owned by LCDJunoG.
+        dma_hw->ints0 = bit;
 
-#ifdef ARDUINO
-            instance->_last_packet_timestamp = millis();
-#else
-            instance->_last_packet_timestamp = to_ms_since_boot(get_absolute_time());
-#endif
-            // Trigger the callback if we have one
-            if (instance->_cb != nullptr) {
-                (*(instance->_cb))((LCDJunoG*)instance);
-            }
+        if (instance->_rx_started) {
+            lcdjunog_dma_rearm(instance);
         }
     }
 }
 
-void LCDJunoG::read_async(volatile uint32_t *buffer, void (*inputUpdatedCallback)(LCDJunoG*)) {
-
-    _buf = buffer;
-    if (inputUpdatedCallback!=nullptr) {
-        _cb = inputUpdatedCallback;
+void LCDJunoG::read_async() {
+    if (!_begun || _rx_started) {
+        return;
     }
 
+    // PIO synchronization and FIFO clearing happen only here, at
+    // initialization. The receive path never jumps the PIO PC or clears the
+    // FIFO again.
     pio_sm_set_enabled(_pio, _sm, false);
-
-    // Reset the PIO state machine to a consistent state. Clear the buffers and registers
     pio_sm_restart(_pio, _sm);
+    pio_sm_clear_fifos(_pio, _sm);
+    pio_sm_exec(_pio, _sm, pio_encode_jmp(_prgm_offset));
 
-    //setup dma
+    // Clear any stale sticky RXSTALL flag for this state machine.
+    _pio->fdebug = (1u << _sm);
+
+    _rx_read_seq = 0;
+    _rx_epoch_seq = 0;
+    _rx_epoch_base = 0;
+    _rx_discontinuity_events = 0;
+    _rx_words_skipped = 0;
+    _rx_dma_rearms = 0;
+
+    // setup dma: continuous ring-buffer receive, paced by PIO RX DREQ
     dma_channel_config cfg = dma_channel_get_default_config(_dma_chan);
 
     // Reading from constant address, writing to incrementing byte addresses
@@ -167,35 +261,116 @@ void LCDJunoG::read_async(volatile uint32_t *buffer, void (*inputUpdatedCallback
     // Pace transfers based on DREQ_PIO0_RX0 (or whichever pio and sm we are using)
     channel_config_set_dreq(&cfg, pio_get_dreq(_pio, _sm, false));
 
-    //channel_config_set_ring(&cfg, true, 5);
+    // Wrap the write address inside the LCDJunoG-owned ring.
+    channel_config_set_ring(&cfg, true, LCDJUNOG_RX_RING_SIZE_BITS);
+
+    // Prefer RX DMA over other DMA traffic to drain the PIO FIFO promptly.
+    // Set the CTRL bit directly for compatibility with older Pico SDKs that
+    // do not provide channel_config_set_high_priority().
+    cfg.ctrl |= DMA_CH0_CTRL_TRIG_HIGH_PRIORITY_BITS;
+
+    dma_channel_set_irq0_enabled(_dma_chan, false);
+    dma_hw->ints0 = 1u << _dma_chan;
+
     dma_channel_configure(
-        _dma_chan, 
+        _dma_chan,
         &cfg,
-        NULL,    // dst
-        &_pio->rxf[_sm],  // src. Direct read access to the RX FIFO for this state machine
-        RAW_DATA_BUFFER_LENGTH,
+        (volatile void *)_rx_ring,
+        &_pio->rxf[_sm],
+        LCDJUNOG_RX_DMA_MAX_TRANSFERS,
         false
     );
 
+    if (!lcdjunog_dma_irq_installed) {
+        irq_set_exclusive_handler(DMA_IRQ_0, lcdjunog_dma_handler);
+        irq_set_enabled(DMA_IRQ_0, true);
+        lcdjunog_dma_irq_installed = true;
+    }
+
     dma_channel_set_irq0_enabled(_dma_chan, true);
-    irq_set_exclusive_handler(DMA_IRQ_0, lcdjunog_dma_handler);
-    irq_set_enabled(DMA_IRQ_0, true);
 
-    //aaand start!
-    dma_channel_set_write_addr(_dma_chan, buffer, true);
-    pio_sm_exec(_pio, _sm, pio_encode_jmp(_prgm_offset));
-    pio_sm_clear_fifos(_pio, _sm);
-#ifdef ARDUINO
-    _last_packet_timestamp = millis();
-#else
-    _last_packet_timestamp = to_ms_since_boot(get_absolute_time());
-#endif
+    _rx_started = true;
 
+    // Start DMA first so the FIFO is drained as soon as PIO pushes.
+    dma_channel_set_trans_count(_dma_chan, LCDJUNOG_RX_DMA_MAX_TRANSFERS, true);
     pio_sm_set_enabled(_pio, _sm, true);
 }
 
-unsigned long LCDJunoG::latest_packet_timestamp() {
-    return _last_packet_timestamp;
+LCDJunoG::ReadResult LCDJunoG::readNext(uint32_t &word) {
+    if (!_rx_started) {
+        return ReadResult::Empty;
+    }
+
+    // PIO PUSH is blocking. If the RX FIFO filled, the SM stalled and may
+    // have missed CS edges; RXSTALL is the hardware's sticky record of that.
+    if ((_pio->fdebug & (1u << _sm)) != 0u) {
+        // While the FIFO is still full the stalled word may not have moved
+        // into the ring yet. Wait for DMA to drain it before resynchronizing.
+        if ((_pio->fstat & (1u << (PIO_FSTAT_RXFULL_LSB + _sm))) != 0u) {
+            return ReadResult::Empty;
+        }
+
+        // Stall window is over. Clear the sticky flag and discard every
+        // received-but-unread word so that the next word delivered is
+        // strictly after the stall window and cannot hide an unknown gap.
+        _pio->fdebug = (1u << _sm);
+        uint64_t p = lcdjunog_snapshot_producer(this);
+        if (p > _rx_read_seq) {
+            lcdjunog_saturating_add(_rx_words_skipped, p - _rx_read_seq);
+        }
+        _rx_read_seq = p;
+        lcdjunog_saturating_add(_rx_discontinuity_events, 1u);
+        return ReadResult::Discontinuity;
+    }
+
+    uint64_t p1 = lcdjunog_snapshot_producer(this);
+    if (p1 <= _rx_read_seq) {
+        return ReadResult::Empty;
+    }
+    if (p1 - _rx_read_seq > LCDJUNOG_RX_SAFE_WORDS) {
+        // Producer wrapped over unread words (or the ring is completely full
+        // and the oldest cell is the producer's next write target).
+        uint64_t safe_start = p1 - LCDJUNOG_RX_SAFE_WORDS;
+        lcdjunog_saturating_add(_rx_words_skipped, safe_start - _rx_read_seq);
+        _rx_read_seq = safe_start;
+        lcdjunog_saturating_add(_rx_discontinuity_events, 1u);
+        return ReadResult::Discontinuity;
+    }
+
+    lcdjunog_compiler_barrier();
+    uint32_t w = _rx_ring[(uint32_t)_rx_read_seq & (LCDJUNOG_RX_RING_WORDS - 1u)];
+    lcdjunog_compiler_barrier();
+
+    // Re-check after reading the cell: if the producer advanced far enough
+    // that a DMA write could target or have targeted this slot, the read may
+    // be stale or overwritten, so do not deliver it.
+    uint64_t p2 = lcdjunog_snapshot_producer(this);
+    if (p2 <= _rx_read_seq) {
+        return ReadResult::Empty;
+    }
+    if (p2 - _rx_read_seq > LCDJUNOG_RX_SAFE_WORDS) {
+        uint64_t safe_start = p2 - LCDJUNOG_RX_SAFE_WORDS;
+        lcdjunog_saturating_add(_rx_words_skipped, safe_start - _rx_read_seq);
+        _rx_read_seq = safe_start;
+        lcdjunog_saturating_add(_rx_discontinuity_events, 1u);
+        return ReadResult::Discontinuity;
+    }
+
+    _rx_read_seq++;
+    word = w;
+    return ReadResult::Word;
+}
+
+uint32_t LCDJunoG::discontinuityEvents() const {
+    return _rx_discontinuity_events;
+}
+
+uint32_t LCDJunoG::wordsSkipped() const {
+    return _rx_words_skipped;
+}
+
+uint32_t LCDJunoG::dmaRearms() const {
+    return _rx_dma_rearms;
 }
 
 uint LCDJunoG::pin() {
@@ -204,36 +379,38 @@ uint LCDJunoG::pin() {
 
 void LCDJunoG::end()
 {
+    if (!_begun) {
+        return;
+    }
+
     // Stop the PIO state machine
     pio_sm_set_enabled(_pio, _sm, false);
 
-    // Remove the PIO program from the PIO program memory
-    uint pio_id = pio_get_index(_pio);
-    bool inuse = false;
-    for(uint i=0;i<NUM_DMA_CHANS;i++) {
-        if(i==_dma_chan) {
-            continue;
-        }
-        if(pio_id == pio_get_index(active_inputs[i]->_pio)) {
-            inuse = true;
-            break;
-        }
+    if (_rx_started) {
+        dma_channel_set_irq0_enabled(_dma_chan, false);
+        dma_channel_abort(_dma_chan);
+        // RP2040-E13 can leave a spurious completion after abort.
+        dma_hw->ints0 = 1u << _dma_chan;
+        _rx_started = false;
     }
-    if(!inuse) {
-        _prgm_loaded = false;
+
+    active_inputs[_dma_chan] = nullptr;
+
+    // Each instance loads its own copy of its PIO program, so it can release
+    // its instruction-memory allocation independently of any other instance
+    // active on the same PIO block.
+    if (_prgm_loaded) {
         if (_cs == 1)
             pio_remove_program(_pio, &LCDJunoG_cs1_program, _prgm_offset);
         else if (_cs == 2)
             pio_remove_program(_pio, &LCDJunoG_cs2_program, _prgm_offset);
-
-        _prgm_offset=0;
+        _prgm_loaded = false;
+        _prgm_offset = 0;
     }
 
     // Unclaim the sm
     pio_sm_unclaim(_pio, _sm);
 
     dma_channel_unclaim(_dma_chan);
-    active_inputs[_dma_chan] = nullptr;
-
-    _buf = nullptr;
+    _begun = false;
 }
