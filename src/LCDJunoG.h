@@ -30,6 +30,12 @@
 #define LCDJUNOG_RX_RING_WORDS 2048u
 #define LCDJUNOG_RX_RING_BYTES (LCDJUNOG_RX_RING_WORDS * 4u)
 #define LCDJUNOG_RX_RING_SIZE_BITS 13u
+// Target builds require full DMA-wrap alignment. Host mock tests on PE/COFF
+// toolchains may override this because their linker caps static object
+// alignment at 4 KiB; firmware builds never define this override.
+#ifndef LCDJUNOG_RX_RING_ALIGN
+#define LCDJUNOG_RX_RING_ALIGN LCDJUNOG_RX_RING_BYTES
+#endif
 // One long DMA transfer count; it is re-armed (without touching PIO or the
 // ring write address) only when this many words have been transferred.
 #define LCDJUNOG_RX_DMA_MAX_TRANSFERS 0xFFFFFFFFu

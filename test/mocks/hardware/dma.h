@@ -48,6 +48,7 @@ extern dma_hw_t mock_dma_hw;
 #define dma_hw (&mock_dma_hw)
 
 extern dma_channel_config mock_dma_saved_cfg[NUM_DMA_CHANNELS_MOCK];
+extern uintptr_t mock_dma_write_addr[NUM_DMA_CHANNELS_MOCK];
 extern int mock_dma_claim_fail;
 extern int mock_dma_unclaim_count;
 extern int mock_dma_abort_count;

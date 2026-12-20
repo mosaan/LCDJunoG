@@ -101,7 +101,7 @@ private:
 };
 
 /* Maximum number of dirty cells transferred in a single parallel pushImage. */
-static constexpr uint16_t MAX_PARALLEL_STRIP_CELLS = 16;
+static constexpr uint16_t MAX_PARALLEL_STRIP_CELLS = 8;
 
 /*
  * Build the RGB565 pixel buffer for a horizontal run of LCD data bytes in one

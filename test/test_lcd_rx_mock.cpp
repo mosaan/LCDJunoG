@@ -4,8 +4,11 @@
  * Build (from repository root, after adding test/mocks to the include path):
  *   zig c++ -std=gnu++17 -Wall -Wextra -I test/mocks -I src \
  *     -DJUNO_D0=8 -DJUNO_RS=18 -DJUNO_CS1=19 -DJUNO_CS2=20 \
+ *     -DLCDJUNOG_RX_RING_ALIGN=4 \
  *     test/test_lcd_rx_mock.cpp src/LCDJunoG.cpp -o test_lcd_rx_mock.exe
  *   ./test_lcd_rx_mock.exe
+ * (-DLCDJUNOG_RX_RING_ALIGN=4 is only for host linkers such as PE/COFF that
+ * cap static alignment at 4 KiB; target firmware uses full 8 KiB alignment.)
  *
  * The RP2040 PIO/DMA/IRQ APIs are replaced by the small mocks in test/mocks;
  * the test exercises LCDJunoG's ring indexing, wrap, overrun/resync,
@@ -26,6 +29,7 @@
 
 dma_hw_t mock_dma_hw;
 dma_channel_config mock_dma_saved_cfg[NUM_DMA_CHANNELS_MOCK];
+uintptr_t mock_dma_write_addr[NUM_DMA_CHANNELS_MOCK];
 int mock_dma_claim_fail = 0;
 int mock_dma_unclaim_count = 0;
 int mock_dma_abort_count = 0;
@@ -39,10 +43,15 @@ int mock_pio_program_words[2] = {0, 0};
 int mock_pio_remove_count = 0;
 int mock_pio_sm_enabled[2][4] = {{0}};
 int mock_pio_sm_exec_count = 0;
+int mock_pio_restart_count = 0;
+int mock_pio_clear_fifo_count = 0;
 bool mock_pio_sm_claimed[2][4] = {{false}};
 
 irq_handler_t mock_dma_irq_handler = nullptr;
 int mock_irq_enabled = 0;
+int mock_irq_shared_add_count = 0;
+int mock_irq_exclusive_count = 0;
+int mock_irq_disable_count = 0;
 
 #define MOCK_RING_SIZE_MASK (0xFu << 20)
 #define MOCK_RING_WRITE_SEL (1u << 24)
@@ -113,8 +122,8 @@ void pio_sm_init(PIO pio, uint sm, uint offset, const pio_sm_config *config) {
 void pio_sm_set_enabled(PIO pio, uint sm, bool enabled) {
     mock_pio_sm_enabled[mock_pio_index(pio)][sm] = enabled ? 1 : 0;
 }
-void pio_sm_restart(PIO pio, uint sm) { (void)pio; (void)sm; }
-void pio_sm_clear_fifos(PIO pio, uint sm) { (void)pio; (void)sm; }
+void pio_sm_restart(PIO pio, uint sm) { (void)pio; (void)sm; ++mock_pio_restart_count; }
+void pio_sm_clear_fifos(PIO pio, uint sm) { (void)pio; (void)sm; ++mock_pio_clear_fifo_count; }
 void pio_sm_exec(PIO pio, uint sm, uint16_t instr) { (void)pio; (void)sm; (void)instr; ++mock_pio_sm_exec_count; }
 uint pio_get_dreq(PIO pio, uint sm, bool is_tx) {
     return (uint)(0x80u + mock_pio_index(pio) * 16u + sm * 4u + (is_tx ? 1u : 0u));
@@ -147,6 +156,7 @@ void dma_channel_configure(uint channel, const dma_channel_config *config,
                            volatile void *write_addr, const volatile void *read_addr,
                            uint32_t transfer_count, bool trigger) {
     mock_dma_saved_cfg[channel] = *config;
+    mock_dma_write_addr[channel] = (uintptr_t)write_addr;
     mock_dma_hw.ch[channel].write_addr = (uint32_t)(uintptr_t)write_addr;
     mock_dma_hw.ch[channel].read_addr = (uint32_t)(uintptr_t)read_addr;
     mock_dma_hw.ch[channel].transfer_count = transfer_count;
@@ -182,10 +192,23 @@ void dma_channel_abort(uint channel) {
 }
 
 void irq_set_exclusive_handler(uint irq, irq_handler_t handler) {
-    if (irq == DMA_IRQ_0) mock_dma_irq_handler = handler;
+    if (irq == DMA_IRQ_0) {
+        mock_dma_irq_handler = handler;
+        ++mock_irq_exclusive_count;
+    }
+}
+void irq_add_shared_handler(uint irq, irq_handler_t handler, uint8_t order_priority) {
+    (void)order_priority;
+    if (irq == DMA_IRQ_0) {
+        mock_dma_irq_handler = handler;
+        ++mock_irq_shared_add_count;
+    }
 }
 void irq_set_enabled(uint irq, bool enabled) {
-    if (irq == DMA_IRQ_0) mock_irq_enabled = enabled ? 1 : 0;
+    if (irq == DMA_IRQ_0) {
+        mock_irq_enabled = enabled ? 1 : 0;
+        if (!enabled) ++mock_irq_disable_count;
+    }
 }
 
 // LCDJunoG.cpp exposes the global ISR.
@@ -208,6 +231,7 @@ static int g_failures = 0;
 static void resetMocks() {
     std::memset(&mock_dma_hw, 0, sizeof(mock_dma_hw));
     std::memset(mock_dma_saved_cfg, 0, sizeof(mock_dma_saved_cfg));
+    std::memset(mock_dma_write_addr, 0, sizeof(mock_dma_write_addr));
     mock_dma_claim_fail = 0;
     mock_dma_unclaim_count = 0;
     mock_dma_abort_count = 0;
@@ -221,7 +245,12 @@ static void resetMocks() {
     mock_pio_remove_count = 0;
     std::memset(mock_pio_sm_enabled, 0, sizeof(mock_pio_sm_enabled));
     mock_pio_sm_exec_count = 0;
+    mock_pio_restart_count = 0;
+    mock_pio_clear_fifo_count = 0;
     std::memset(mock_pio_sm_claimed, 0, sizeof(mock_pio_sm_claimed));
+    mock_irq_shared_add_count = 0;
+    mock_irq_exclusive_count = 0;
+    mock_irq_disable_count = 0;
     // mock_dma_irq_handler / mock_irq_enabled are process-global in LCDJunoG
     // after the first read_async(), so keep them across test resets.
 }
@@ -329,7 +358,14 @@ static void testRingWrapOrderingAndConfiguration() {
     inst.read_async();
     CHECK(inst._rx_started);
     CHECK(inst._rx_ring != nullptr);
+#if LCDJUNOG_RX_RING_ALIGN >= LCDJUNOG_RX_RING_BYTES
     CHECK(((uintptr_t)inst._rx_ring % LCDJUNOG_RX_RING_BYTES) == 0);
+#else
+    CHECK(((uintptr_t)inst._rx_ring % LCDJUNOG_RX_RING_ALIGN) == 0);
+#endif
+    CHECK(mock_irq_shared_add_count == 1);
+    CHECK(mock_irq_exclusive_count == 0);
+    CHECK(mock_irq_enabled == 1);
 
     uint chan = inst._dma_chan;
     dma_channel_config cfg = mock_dma_saved_cfg[chan];
@@ -417,26 +453,39 @@ static void testRxStallHandling() {
 
     PIO pio = inst._pio;
     uint sm = inst._sm;
+    uint chan = inst._dma_chan;
     pio->fstat = (1u << sm);
     pio->fdebug.set(1u << sm);
 
-    // While the FIFO is still full the stalled word may not have reached
-    // the ring, so readNext waits instead of resynchronizing prematurely.
+    // RXSTALL recovery must discard all buffered pre-gap words (including
+    // words still in the PIO FIFO), quiesce SM/DMA and restart a fresh epoch.
+    // It must report Discontinuity immediately, even while RXFULL is set.
     uint32_t word = 0xCAFEBABEu;
-    CHECK(inst.readNext(word) == LCDJunoG::ReadResult::Empty);
-    CHECK(word == 0xCAFEBABEu);
-    CHECK((uint32_t)pio->fdebug != 0);
-
-    pio->fstat = 0;
     CHECK(inst.readNext(word) == LCDJunoG::ReadResult::Discontinuity);
     CHECK(word == 0xCAFEBABEu);
     CHECK((uint32_t)pio->fdebug == 0);
     CHECK(inst.discontinuityEvents() == 1);
     CHECK(inst.wordsSkipped() == 3);
-    expectEmpty(inst);
+    CHECK(inst._rx_epoch_base == 0);
+    CHECK(inst._rx_read_seq == 0);
+    CHECK(inst._rx_epoch_seq == 0);
+    CHECK(mock_dma_abort_count == 1);
+    CHECK(mock_pio_restart_count == 2);      // read_async + recovery
+    CHECK(mock_pio_clear_fifo_count == 2);   // read_async + recovery
+    CHECK(mock_dma_write_addr[chan] == (uintptr_t)inst._rx_ring);
+    CHECK((mock_dma_saved_cfg[chan].ctrl & MOCK_RING_SIZE_MASK) ==
+          (LCDJUNOG_RX_RING_SIZE_BITS << 20));
+    CHECK((mock_dma_saved_cfg[chan].ctrl & DMA_CH0_CTRL_TRIG_HIGH_PRIORITY_BITS) != 0);
+    CHECK((mock_dma_hw.inte0 & (1u << chan)) != 0);
+    CHECK(mock_dma_hw.ch[chan].transfer_count == LCDJUNOG_RX_DMA_MAX_TRANSFERS);
+    CHECK(mock_pio_sm_enabled[1][sm] == 1);
+    CHECK(mock_irq_enabled == 1);
 
+    // None of the pre-gap ring words may be delivered after recovery.
+    expectEmpty(inst);
     mockProduce(inst, 0x00000004u);
     expectWord(inst, 0x00000004u);
+    expectEmpty(inst);
     CHECK(inst.discontinuityEvents() == 1);
     inst.end();
 }
@@ -492,8 +541,13 @@ static void testCsIndependenceAndSimultaneousRearm() {
     CHECK(cs1._sm != cs2._sm);
     CHECK(cs1._rx_ring != cs2._rx_ring);
     CHECK(cs1._rx_ring_slot != cs2._rx_ring_slot);
+#if LCDJUNOG_RX_RING_ALIGN >= LCDJUNOG_RX_RING_BYTES
     CHECK(((uintptr_t)cs1._rx_ring % LCDJUNOG_RX_RING_BYTES) == 0);
     CHECK(((uintptr_t)cs2._rx_ring % LCDJUNOG_RX_RING_BYTES) == 0);
+#else
+    CHECK(((uintptr_t)cs1._rx_ring % LCDJUNOG_RX_RING_ALIGN) == 0);
+    CHECK(((uintptr_t)cs2._rx_ring % LCDJUNOG_RX_RING_ALIGN) == 0);
+#endif
     CHECK(mock_dma_irq_handler != nullptr);
     CHECK(mock_irq_enabled == 1);
 
@@ -529,6 +583,15 @@ static void testCsIndependenceAndSimultaneousRearm() {
     expectEmpty(cs1);
     expectEmpty(cs2);
 
+    // A foreign DMA_IRQ_0 channel bit must not be cleared by our handler.
+    const uint32_t foreign_bit = 1u << 5;
+    mock_dma_hw.ints0 |= foreign_bit;
+    lcdjunog_dma_handler();
+    CHECK((mock_dma_hw.ints0 & foreign_bit) != 0);
+    CHECK(cs1.dmaRearms() == 1);
+    CHECK(cs2.dmaRearms() == 1);
+    mock_dma_hw.ints0 = foreign_bit; // acknowledge in the mock for cleanup
+
     cs1.end();
     cs2.end();
 }
@@ -540,11 +603,14 @@ static void testEndReleasesResourcesAndIsIdempotent() {
     inst.read_async();
     uint chan = inst._dma_chan;
     uint sm = inst._sm;
+    mock_irq_disable_count = 0;
     inst.end();
 
     CHECK(!inst._rx_started);
     CHECK(inst._rx_ring == nullptr);
     CHECK(mock_dma_abort_count == 1);
+    CHECK(mock_irq_disable_count >= 1);
+    CHECK(mock_irq_enabled == 1);
     CHECK(!mock_dma_claimed[chan]);
     CHECK(!mock_pio_sm_claimed[1][sm]);
     CHECK(mock_pio_program_words[1] == 0);

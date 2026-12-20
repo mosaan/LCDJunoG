@@ -44,12 +44,12 @@ static_assert(LCDJUNOG_RX_RING_BYTES >= 4u * 4u,
 // power-of-two-sized aligned object, so an array of them has no per-instance
 // tail padding and each element satisfies the DMA wrap alignment.
 #define LCDJUNOG_MAX_RX_INSTANCES 2u
-struct alignas(LCDJUNOG_RX_RING_BYTES) LcdRxRingStorage {
+struct alignas(LCDJUNOG_RX_RING_ALIGN) LcdRxRingStorage {
     volatile uint32_t words[LCDJUNOG_RX_RING_WORDS];
 };
 static_assert(sizeof(LcdRxRingStorage) == LCDJUNOG_RX_RING_BYTES,
               "RX ring storage must not contain padding");
-static_assert(alignof(LcdRxRingStorage) >= LCDJUNOG_RX_RING_BYTES,
+static_assert(alignof(LcdRxRingStorage) >= LCDJUNOG_RX_RING_ALIGN,
               "RX ring storage must be aligned for DMA ring wrapping");
 
 static LcdRxRingStorage lcdjunog_rx_rings[LCDJUNOG_MAX_RX_INSTANCES];
@@ -95,6 +95,83 @@ static uint64_t lcdjunog_snapshot_producer(LCDJunoG *instance) {
     } while (seq1 != seq2 || (seq1 & 1u) != 0u);
 
     return base + (uint64_t)(uint32_t)(LCDJUNOG_RX_DMA_MAX_TRANSFERS - remaining);
+}
+
+static void lcdjunog_configure_dma_ring(LCDJunoG *instance) {
+    // setup dma: continuous ring-buffer receive, paced by PIO RX DREQ
+    dma_channel_config cfg = dma_channel_get_default_config(instance->_dma_chan);
+
+    // Reading from constant address, writing to incrementing byte addresses
+    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
+    channel_config_set_read_increment(&cfg, false);
+    channel_config_set_write_increment(&cfg, true);
+
+    // Pace transfers based on DREQ_PIO0_RX0 (or whichever pio and sm we are using)
+    channel_config_set_dreq(&cfg, pio_get_dreq(instance->_pio, instance->_sm, false));
+
+    // Wrap the write address inside the LCDJunoG-owned ring.
+    channel_config_set_ring(&cfg, true, LCDJUNOG_RX_RING_SIZE_BITS);
+
+    // Prefer RX DMA over other DMA traffic to drain the PIO FIFO promptly.
+    // Set the CTRL bit directly for compatibility with older Pico SDKs that
+    // do not provide channel_config_set_high_priority().
+    cfg.ctrl |= DMA_CH0_CTRL_TRIG_HIGH_PRIORITY_BITS;
+
+    dma_channel_configure(
+        instance->_dma_chan,
+        &cfg,
+        (volatile void *)instance->_rx_ring,
+        &instance->_pio->rxf[instance->_sm],
+        LCDJUNOG_RX_DMA_MAX_TRANSFERS,
+        false
+    );
+}
+
+static void lcdjunog_start_dma_ring(LCDJunoG *instance) {
+    dma_channel_set_trans_count(instance->_dma_chan, LCDJUNOG_RX_DMA_MAX_TRANSFERS, true);
+}
+
+// Recover from a PIO RXSTALL (blocking PUSH while the RX FIFO was full).
+// The FIFO can still hold up to 7-8 pre-gap words when RXFULL clears, so simply
+// skipping to the current producer would later deliver those stale words as if
+// they followed the gap. Instead stop the SM, abort DMA, discard FIFO/ring
+// contents and restart both from a clean epoch. Normal continuous receive never
+// takes this path.
+static void lcdjunog_recover_rx_stall(LCDJunoG *instance) {
+    if (lcdjunog_dma_irq_installed) {
+        irq_set_enabled(DMA_IRQ_0, false);
+    }
+
+    pio_sm_set_enabled(instance->_pio, instance->_sm, false);
+    dma_channel_set_irq0_enabled(instance->_dma_chan, false);
+    dma_channel_abort(instance->_dma_chan);
+    dma_hw->ints0 = 1u << instance->_dma_chan;
+
+    uint64_t p = lcdjunog_snapshot_producer(instance);
+    if (p > instance->_rx_read_seq) {
+        lcdjunog_saturating_add(instance->_rx_words_skipped, p - instance->_rx_read_seq);
+    }
+    lcdjunog_saturating_add(instance->_rx_discontinuity_events, 1u);
+
+    // Drop every buffered pre-gap word and reset the PIO program to its start.
+    pio_sm_restart(instance->_pio, instance->_sm);
+    pio_sm_clear_fifos(instance->_pio, instance->_sm);
+    pio_sm_exec(instance->_pio, instance->_sm, pio_encode_jmp(instance->_prgm_offset));
+    instance->_pio->fdebug = (1u << instance->_sm);
+
+    // Start a fresh sequence/ring epoch at the ring base.
+    instance->_rx_epoch_seq = 0;
+    instance->_rx_epoch_base = 0;
+    instance->_rx_read_seq = 0;
+    lcdjunog_configure_dma_ring(instance);
+    dma_hw->ints0 = 1u << instance->_dma_chan;
+    dma_channel_set_irq0_enabled(instance->_dma_chan, true);
+    lcdjunog_start_dma_ring(instance);
+    pio_sm_set_enabled(instance->_pio, instance->_sm, true);
+
+    if (lcdjunog_dma_irq_installed) {
+        irq_set_enabled(DMA_IRQ_0, true);
+    }
 }
 
 static void lcdjunog_dma_rearm(LCDJunoG *instance) {
@@ -248,7 +325,9 @@ LCDJunoG::return_code LCDJunoG::begin(uint pin, PIO pio, uint cs)
 
 void lcdjunog_dma_handler() {
     // Snapshot the pending bits so two channels that complete together are
-    // both serviced without clearing each other's interrupt.
+    // both serviced without clearing each other's interrupt. Only bits owned by
+    // LCDJunoG are acknowledged; other users of DMA_IRQ_0 keep their pending
+    // bits so a shared handler can service them.
     uint32_t pending = dma_hw->ints0;
     for (int i = 0; i < NUM_DMA_CHANS; i++) {
         uint32_t bit = 1u << i;
@@ -256,7 +335,6 @@ void lcdjunog_dma_handler() {
         LCDJunoG *instance = active_inputs[i];
         if (instance == nullptr) continue;
 
-        // Acknowledge only channels owned by LCDJunoG.
         dma_hw->ints0 = bit;
 
         if (instance->_rx_started) {
@@ -271,8 +349,8 @@ void LCDJunoG::read_async() {
     }
 
     // PIO synchronization and FIFO clearing happen only here, at
-    // initialization. The receive path never jumps the PIO PC or clears the
-    // FIFO again.
+    // initialization. The receive path resets PIO/FIFO only on RXSTALL
+    // recovery, never during normal continuous reception.
     pio_sm_set_enabled(_pio, _sm, false);
     pio_sm_restart(_pio, _sm);
     pio_sm_clear_fifos(_pio, _sm);
@@ -288,39 +366,15 @@ void LCDJunoG::read_async() {
     _rx_words_skipped = 0;
     _rx_dma_rearms = 0;
 
-    // setup dma: continuous ring-buffer receive, paced by PIO RX DREQ
-    dma_channel_config cfg = dma_channel_get_default_config(_dma_chan);
-
-    // Reading from constant address, writing to incrementing byte addresses
-    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
-    channel_config_set_read_increment(&cfg, false);
-    channel_config_set_write_increment(&cfg, true);
-
-    // Pace transfers based on DREQ_PIO0_RX0 (or whichever pio and sm we are using)
-    channel_config_set_dreq(&cfg, pio_get_dreq(_pio, _sm, false));
-
-    // Wrap the write address inside the LCDJunoG-owned ring.
-    channel_config_set_ring(&cfg, true, LCDJUNOG_RX_RING_SIZE_BITS);
-
-    // Prefer RX DMA over other DMA traffic to drain the PIO FIFO promptly.
-    // Set the CTRL bit directly for compatibility with older Pico SDKs that
-    // do not provide channel_config_set_high_priority().
-    cfg.ctrl |= DMA_CH0_CTRL_TRIG_HIGH_PRIORITY_BITS;
-
     dma_channel_set_irq0_enabled(_dma_chan, false);
     dma_hw->ints0 = 1u << _dma_chan;
-
-    dma_channel_configure(
-        _dma_chan,
-        &cfg,
-        (volatile void *)_rx_ring,
-        &_pio->rxf[_sm],
-        LCDJUNOG_RX_DMA_MAX_TRANSFERS,
-        false
-    );
+    lcdjunog_configure_dma_ring(this);
 
     if (!lcdjunog_dma_irq_installed) {
-        irq_set_exclusive_handler(DMA_IRQ_0, lcdjunog_dma_handler);
+        // Shared handler: DMA_IRQ_0 is a shared peripheral interrupt, so
+        // another DMA user can add its own handler without being clobbered.
+        irq_add_shared_handler(DMA_IRQ_0, lcdjunog_dma_handler,
+                               PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
         irq_set_enabled(DMA_IRQ_0, true);
         lcdjunog_dma_irq_installed = true;
     }
@@ -330,7 +384,7 @@ void LCDJunoG::read_async() {
     _rx_started = true;
 
     // Start DMA first so the FIFO is drained as soon as PIO pushes.
-    dma_channel_set_trans_count(_dma_chan, LCDJUNOG_RX_DMA_MAX_TRANSFERS, true);
+    lcdjunog_start_dma_ring(this);
     pio_sm_set_enabled(_pio, _sm, true);
 }
 
@@ -342,22 +396,7 @@ LCDJunoG::ReadResult LCDJunoG::readNext(uint32_t &word) {
     // PIO PUSH is blocking. If the RX FIFO filled, the SM stalled and may
     // have missed CS edges; RXSTALL is the hardware's sticky record of that.
     if ((_pio->fdebug & (1u << _sm)) != 0u) {
-        // While the FIFO is still full the stalled word may not have moved
-        // into the ring yet. Wait for DMA to drain it before resynchronizing.
-        if ((_pio->fstat & (1u << (PIO_FSTAT_RXFULL_LSB + _sm))) != 0u) {
-            return ReadResult::Empty;
-        }
-
-        // Stall window is over. Clear the sticky flag and discard every
-        // received-but-unread word so that the next word delivered is
-        // strictly after the stall window and cannot hide an unknown gap.
-        _pio->fdebug = (1u << _sm);
-        uint64_t p = lcdjunog_snapshot_producer(this);
-        if (p > _rx_read_seq) {
-            lcdjunog_saturating_add(_rx_words_skipped, p - _rx_read_seq);
-        }
-        _rx_read_seq = p;
-        lcdjunog_saturating_add(_rx_discontinuity_events, 1u);
+        lcdjunog_recover_rx_stall(this);
         return ReadResult::Discontinuity;
     }
 
@@ -423,6 +462,12 @@ void LCDJunoG::end()
         return;
     }
 
+    // Keep the DMA IRQ from re-arming this channel while it is being stopped
+    // and removed from active_inputs.
+    if (lcdjunog_dma_irq_installed) {
+        irq_set_enabled(DMA_IRQ_0, false);
+    }
+
     // Stop the PIO state machine
     pio_sm_set_enabled(_pio, _sm, false);
 
@@ -435,6 +480,10 @@ void LCDJunoG::end()
     }
 
     active_inputs[_dma_chan] = nullptr;
+
+    if (lcdjunog_dma_irq_installed) {
+        irq_set_enabled(DMA_IRQ_0, true);
+    }
 
     // Each instance loads its own copy of its PIO program, so it can release
     // its instruction-memory allocation independently of any other instance
