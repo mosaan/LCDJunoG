@@ -35,8 +35,25 @@ static_assert((LCDJUNOG_RX_RING_WORDS & (LCDJUNOG_RX_RING_WORDS - 1u)) == 0u,
               "RX ring word count must be a power of two");
 static_assert((1u << LCDJUNOG_RX_RING_SIZE_BITS) == LCDJUNOG_RX_RING_BYTES,
               "RX ring DMA wrap size must match ring byte size");
-static_assert(alignof(LCDJunoG) >= LCDJUNOG_RX_RING_BYTES,
-              "LCDJunoG must be aligned for DMA ring wrapping");
+static_assert(LCDJUNOG_RX_RING_BYTES <= 32768u,
+              "RP2040 DMA ring wrap size is limited to 32 KiB");
+static_assert(LCDJUNOG_RX_RING_BYTES >= 4u * 4u,
+              "RP2040 DMA ring wrap size must be at least 4 words");
+
+// Up to two LCDJunoG instances (CS1 and CS2).  Each ring is a standalone
+// power-of-two-sized aligned object, so an array of them has no per-instance
+// tail padding and each element satisfies the DMA wrap alignment.
+#define LCDJUNOG_MAX_RX_INSTANCES 2u
+struct alignas(LCDJUNOG_RX_RING_BYTES) LcdRxRingStorage {
+    volatile uint32_t words[LCDJUNOG_RX_RING_WORDS];
+};
+static_assert(sizeof(LcdRxRingStorage) == LCDJUNOG_RX_RING_BYTES,
+              "RX ring storage must not contain padding");
+static_assert(alignof(LcdRxRingStorage) >= LCDJUNOG_RX_RING_BYTES,
+              "RX ring storage must be aligned for DMA ring wrapping");
+
+static LcdRxRingStorage lcdjunog_rx_rings[LCDJUNOG_MAX_RX_INSTANCES];
+static bool lcdjunog_rx_ring_used[LCDJUNOG_MAX_RX_INSTANCES] = {false, false};
 
 static inline void lcdjunog_compiler_barrier() {
     __asm__ __volatile__("" ::: "memory");
@@ -155,6 +172,24 @@ LCDJunoG::return_code LCDJunoG::begin(uint pin, PIO pio, uint cs)
         return ERR_NO_DMA_CHANNEL;
     }
 
+    uint ring_slot = LCDJUNOG_MAX_RX_INSTANCES;
+    for (uint i = 0; i < LCDJUNOG_MAX_RX_INSTANCES; ++i) {
+        if (!lcdjunog_rx_ring_used[i]) {
+            ring_slot = i;
+            break;
+        }
+    }
+    if (ring_slot >= LCDJUNOG_MAX_RX_INSTANCES) {
+        dma_channel_unclaim((uint)chan);
+        pio_sm_unclaim(pio, (uint)sm);
+        if (_prgm_loaded) {
+            pio_remove_program(pio, program, _prgm_offset);
+            _prgm_loaded = false;
+            _prgm_offset = 0;
+        }
+        return ERR_NO_RX_BUFFER;
+    }
+
     // Set this pin's GPIO function (connect PIO to the pad)
     pio_sm_set_consecutive_pindirs(pio, (uint)sm, pin, 8, false);
     pio_sm_set_pindirs_with_mask(pio, (uint)sm, 0, 1 << RS_PIN_RELATIVE_POSITION);
@@ -194,6 +229,9 @@ LCDJunoG::return_code LCDJunoG::begin(uint pin, PIO pio, uint cs)
     _cs = cs;
     _pin = pin;
     _dma_chan = (uint)chan;
+    _rx_ring = lcdjunog_rx_rings[ring_slot].words;
+    _rx_ring_slot = ring_slot;
+    lcdjunog_rx_ring_used[ring_slot] = true;
     _rx_started = false;
     _rx_read_seq = 0;
     _rx_epoch_seq = 0;
@@ -228,7 +266,7 @@ void lcdjunog_dma_handler() {
 }
 
 void LCDJunoG::read_async() {
-    if (!_begun || _rx_started) {
+    if (!_begun || _rx_started || _rx_ring == nullptr) {
         return;
     }
 
@@ -297,7 +335,7 @@ void LCDJunoG::read_async() {
 }
 
 LCDJunoG::ReadResult LCDJunoG::readNext(uint32_t &word) {
-    if (!_rx_started) {
+    if (!_rx_started || _rx_ring == nullptr) {
         return ReadResult::Empty;
     }
 
@@ -338,8 +376,10 @@ LCDJunoG::ReadResult LCDJunoG::readNext(uint32_t &word) {
     }
 
     lcdjunog_compiler_barrier();
+    lcdjunog_data_barrier();
     uint32_t w = _rx_ring[(uint32_t)_rx_read_seq & (LCDJUNOG_RX_RING_WORDS - 1u)];
     lcdjunog_compiler_barrier();
+    lcdjunog_data_barrier();
 
     // Re-check after reading the cell: if the producer advanced far enough
     // that a DMA write could target or have targeted this slot, the read may
@@ -412,5 +452,10 @@ void LCDJunoG::end()
     pio_sm_unclaim(_pio, _sm);
 
     dma_channel_unclaim(_dma_chan);
+    if (_rx_ring_slot < LCDJUNOG_MAX_RX_INSTANCES) {
+        lcdjunog_rx_ring_used[_rx_ring_slot] = false;
+    }
+    _rx_ring_slot = 0xFF;
+    _rx_ring = nullptr;
     _begun = false;
 }

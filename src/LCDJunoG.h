@@ -22,12 +22,14 @@
   #include "hardware/pio.h"
 #endif
 
-// Receive ring owned by LCDJunoG. 256 words = 1024 bytes per instance, and
-// the DMA write address wraps on a 1024-byte boundary, so the ring must be
-// 1024-byte aligned (alignas below) and the size must be a power of two.
-#define LCDJUNOG_RX_RING_WORDS 256u
+// Receive ring owned by LCDJunoG. 2048 words = 8192 bytes per CS instance.
+// The RP2040 DMA write address wraps on an 8192-byte boundary, so the ring
+// storage must be 8192-byte aligned and the size must be a power of two.
+// Storage lives in a separate aligned pool (not inside LCDJunoG) so that the
+// per-instance alignment padding does not double the RAM footprint.
+#define LCDJUNOG_RX_RING_WORDS 2048u
 #define LCDJUNOG_RX_RING_BYTES (LCDJUNOG_RX_RING_WORDS * 4u)
-#define LCDJUNOG_RX_RING_SIZE_BITS 10u
+#define LCDJUNOG_RX_RING_SIZE_BITS 13u
 // One long DMA transfer count; it is re-armed (without touching PIO or the
 // ring write address) only when this many words have been transferred.
 #define LCDJUNOG_RX_DMA_MAX_TRANSFERS 0xFFFFFFFFu
@@ -46,9 +48,9 @@ public:
     private properties that are declared public so the interrupt handler has access
     */
     // Ring written directly by the RX DMA channel; read by readNext() only.
-    // Declared before other members so it sits at offset 0 of the aligned object
-    // (no leading alignment padding).
-    alignas(LCDJUNOG_RX_RING_BYTES) volatile uint32_t _rx_ring[LCDJUNOG_RX_RING_WORDS];
+    // Points into the 8192-byte-aligned static pool in LCDJunoG.cpp.
+    volatile uint32_t *_rx_ring = nullptr;
+    volatile uint _rx_ring_slot = 0xFF;
 
     volatile PIO _pio;
     volatile uint _sm;
@@ -95,7 +97,10 @@ public:
         ERR_INVALID_ARGUMENT = -3,
 
         // No free DMA channel was available, or its slot could not be used.
-        ERR_NO_DMA_CHANNEL = -4
+        ERR_NO_DMA_CHANNEL = -4,
+
+        // Both static RX ring slots are already in use.
+        ERR_NO_RX_BUFFER = -5
     };
 
     /*

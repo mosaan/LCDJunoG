@@ -9,3 +9,24 @@ in the development cycle.
 
 More information about PlatformIO Unit Testing:
 - https://docs.platformio.org/en/latest/advanced/unit-testing/index.html
+
+Host-side tests (no Pico hardware required)
+===========================================
+Run from the repository root.
+
+1. Pure decoder / dirty-render helpers:
+
+   g++ -std=c++11 -Wall -Wextra -I src test/test_lcd_decode_render.cpp -o test_decode_render
+   ./test_decode_render
+
+2. LCDJunoG DMA ring RX logic with mock PIO/DMA headers:
+
+   g++ -std=gnu++17 -Wall -Wextra -I test/mocks -I src \
+     -DJUNO_D0=8 -DJUNO_RS=18 -DJUNO_CS1=19 -DJUNO_CS2=20 \
+     test/test_lcd_rx_mock.cpp src/LCDJunoG.cpp -o test_lcd_rx_mock
+   ./test_lcd_rx_mock
+
+If g++ is unavailable, `zig c++` accepts the same arguments (use `.exe`
+output names on Windows). The mock test checks ring wrap/overrun, RXSTALL
+resync, counter-expiry re-arm, CS independence and begin/end cleanup; it does
+not model real bus timing or electrical behavior.

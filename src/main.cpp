@@ -151,7 +151,11 @@ uint16_t inline rgb565FromHue(uint8_t hue) {
 static uint16_t parallel_strip_buffer[MAX_PARALLEL_STRIP_CELLS * ZOOM_X * 8 * ZOOM_Y];
 #endif
 
-static const int16_t BG_FILL_STRIP_ROWS = 16;
+// Bound the worst single background repaint slice. At 4 rows the parallel
+// PIO bus needs about 0.25 ms for 4*480 RGB565 pixels, which keeps the receive
+// ring drain margin comfortable while still completing a full repaint in 80
+// interleaved loop iterations (more slices also means more receive service).
+static const int16_t BG_FILL_STRIP_ROWS = 4;
 static bool render_loop_running = false;
 // 0 = idle, 1 = filling TFT background in strips,
 // 2 = (SPI/interlace only) redrawing sparse background sample pixels.
