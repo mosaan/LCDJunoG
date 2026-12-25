@@ -22,24 +22,66 @@
   #include "hardware/pio.h"
 #endif
 
+// Receive ring owned by LCDJunoG. 2048 words = 8192 bytes per CS instance.
+// The RP2040 DMA write address wraps on an 8192-byte boundary, so the ring
+// storage must be 8192-byte aligned and the size must be a power of two.
+// Storage lives in a separate aligned pool (not inside LCDJunoG) so that the
+// per-instance alignment padding does not double the RAM footprint.
+#define LCDJUNOG_RX_RING_WORDS 2048u
+#define LCDJUNOG_RX_RING_BYTES (LCDJUNOG_RX_RING_WORDS * 4u)
+#define LCDJUNOG_RX_RING_SIZE_BITS 13u
+// Target builds require full DMA-wrap alignment. Host mock tests on PE/COFF
+// toolchains may override this because their linker caps static object
+// alignment at 4 KiB; firmware builds never define this override.
+#ifndef LCDJUNOG_RX_RING_ALIGN
+#define LCDJUNOG_RX_RING_ALIGN LCDJUNOG_RX_RING_BYTES
+#endif
+// One long DMA transfer count; it is re-armed (without touching PIO or the
+// ring write address) only when this many words have been transferred.
+#define LCDJUNOG_RX_DMA_MAX_TRANSFERS 0xFFFFFFFFu
+
 class LCDJunoG
 {
-    uint _pin;
-
 public:
+    enum class ReadResult
+    {
+        Empty,
+        Word,
+        Discontinuity
+    };
+
     /*
     private properties that are declared public so the interrupt handler has access
     */
-    volatile uint32_t *_buf;
+    // Ring written directly by the RX DMA channel; read by readNext() only.
+    // Points into the 8192-byte-aligned static pool in LCDJunoG.cpp.
+    volatile uint32_t *_rx_ring = nullptr;
+    volatile uint _rx_ring_slot = 0xFF;
+
     volatile PIO _pio;
     volatile uint _sm;
     volatile uint _dma_chan;
     volatile uint _cs;
     volatile bool _prgm_loaded = false;
     volatile uint _prgm_offset = 0;
+    volatile bool _begun = false;
+    volatile bool _rx_started = false;
+    uint _pin = 0;
 
-    volatile unsigned long _last_packet_timestamp=0;
-    void (*_cb)(LCDJunoG*);
+    // Seqlock-protected DMA epoch so the CPU can derive a monotonic 64-bit
+    // producer sequence number from the live DMA transfer counter.
+    volatile uint32_t _rx_epoch_seq = 0;
+    volatile uint64_t _rx_epoch_base = 0;
+    uint64_t _rx_read_seq = 0;
+
+    // Diagnostics. "events" counts discontinuity notifications; "skipped"
+    // counts received words that were still buffered when a resync discarded
+    // them. It is not a count of words missing at the source, which cannot be
+    // known exactly when the PIO FIFO stalls.
+    uint32_t _rx_discontinuity_events = 0;
+    uint32_t _rx_words_skipped = 0;
+    volatile uint32_t _rx_dma_rearms = 0;
+
     /*
         All different return codes for the DMX class. Only the SUCCESS
         Return code guarantees that the DMX output instance was properly configured
@@ -55,7 +97,16 @@ public:
 
         // There is not enough program memory left in the PIO to fit
         // The DMX PIO program
-        ERR_INSUFFICIENT_PRGM_MEM = -2
+        ERR_INSUFFICIENT_PRGM_MEM = -2,
+
+        // Invalid pin/chip-select argument, or the instance was already begun.
+        ERR_INVALID_ARGUMENT = -3,
+
+        // No free DMA channel was available, or its slot could not be used.
+        ERR_NO_DMA_CHANNEL = -4,
+
+        // Both static RX ring slots are already in use.
+        ERR_NO_RX_BUFFER = -5
     };
 
     /*
@@ -76,38 +127,29 @@ public:
     return_code begin(uint pin, PIO pio = pio0, uint cs = 1);
 
     /*
-        Read the selected channels from .begin(...) into a buffer.
-        Method call blocks until the selected channels have been received
-
-        Param: buffer
-        A pointer to the location where the channels should be received 
-        The buffer should have a max length of
-        513 bytes (1 byte start code + 512 bytes frame). For ordinary
-        DMX data frames, the start code should be 0x00.
+       Start continuous background reception into the LCDJunoG-owned ring.
+       Call once after begin() succeeds. PIO resources are reset only here
+       (initialization), never on DMA wrap/restart.
     */
-    void read(volatile uint32_t *buffer);
+    void read_async();
 
     /*
-        Start async read process. This should only be called once.
-        From then on, the buffer will always contain the latest DMX data.
-        If you want to be notified whenever a new DMX frame has been received,
-        provide a callback function that will be called without arguments.
+       Consume one received word for this CS in order.
+       Returns Word with word filled, Empty if no word is ready, or
+       Discontinuity before the next safe word if a receive gap/overwrite was
+       detected. On Discontinuity no word is consumed and word is untouched.
     */
-    void read_async(volatile uint32_t *buffer, void (*inputUpdatedCallback)(LCDJunoG* instance) = nullptr);
+    ReadResult readNext(uint32_t &word);
 
-    int get_capture_index();
-
-    /*
-        Get the timestamp (like millis()) from the moment the latest dmx packet was received.
-        May be used to detect if the dmx signal has stopped coming in.
-    */
-    unsigned long latest_packet_timestamp();
+    // Diagnostic counters (saturating at UINT32_MAX).
+    uint32_t discontinuityEvents() const;
+    uint32_t wordsSkipped() const;
+    uint32_t dmaRearms() const;
 
     /*
         Get the pin this instance is listening on
     */
     uint pin();
-
 
     /*
         De-inits the DMX input instance. Releases PIO resources. 
